@@ -1,6 +1,6 @@
 import { requireUser } from "@/lib/guard";
 import { watchDb, type WatchSettings } from "@/lib/db";
-import { Nav } from "../nav";
+import { Nav, PageHead } from "../nav";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ const show = (key: string, v: string | null) =>
   v == null ? "—" : key === "repeat_minutes" ? `${v} min` : key === "remind_seen_hours" ? (v === "0" ? "off" : `${v} h`) : key === "alive_hour" ? hourLabel(Number(v)) : v;
 
 export default async function SettingsPage({ searchParams }: { searchParams: Promise<{ saved?: string; err?: string }> }) {
-  await requireUser();
+  const who = await requireUser();
   const sp = await searchParams;
   const { data, error } = await watchDb().rpc("get_settings");
   if (error || !data) {
@@ -32,8 +32,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
 
   return (
     <main className="wall settings">
-      <Nav active="settings" />
-      <h1 className="page-title">Settings</h1>
+      <PageHead title="Settings" sub="alerts, reminders and the daily message" who={who} active="settings" />
       {sp.saved && <p className="notice good">Saved. Watch uses the new settings from its next minute.</p>}
       {sp.err && <p className="notice bad-box">Not saved: {sp.err}</p>}
 

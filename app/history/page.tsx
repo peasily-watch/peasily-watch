@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { requireUser } from "@/lib/guard";
 import { watchDb, type History } from "@/lib/db";
-import { Nav } from "../nav";
+import { Nav, PageHead } from "../nav";
 
 export const dynamic = "force-dynamic";
 
@@ -15,7 +15,7 @@ const human = (t: string | null) =>
 const LEVEL: Record<string, string> = { critical: "Critical", "early warning": "Warning" };
 
 export default async function HistoryPage({ searchParams }: { searchParams: Promise<{ f?: string; days?: string }> }) {
-  await requireUser();
+  const who = await requireUser();
   const sp = await searchParams;
   const f = sp.f === "open" || sp.f === "closed" ? sp.f : "all";
   const days = [7, 30, 90].includes(Number(sp.days)) ? Number(sp.days) : 30;
@@ -42,8 +42,7 @@ export default async function HistoryPage({ searchParams }: { searchParams: Prom
 
   return (
     <main className="wall">
-      <Nav active="history" />
-      <div className="sec-head"><h1 className="page-title">Alert history</h1><span className="muted">last {days} days · every open alert</span></div>
+      <PageHead title="Alert history" sub={`last ${days} days · every open alert`} who={who} active="history" />
 
       <section className="summary">
         <div className={`sum ${open.some((a) => a.level === "critical") ? "critical" : open.length ? "early-warning" : ""}`}>
