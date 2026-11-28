@@ -38,11 +38,6 @@ const short = (t: string | null | undefined) => {
 const LEVEL: Record<string, string> = { critical: "Critical", "early warning": "Early warning", ok: "Fine", unknown: "Not known yet" };
 const cls = (l: string) => l.replace(" ", "-");
 
-// the first step from the runbook, shown on the card (the full page is "What to do")
-const NEXT: Record<string, string> = {
-  "db-backup": "Re-run the failed backup. Two nights missed: Sandeep at once.",
-  "email-slow": "Wake the Email sender. Still waiting after 15 minutes: Sandeep.",
-};
 
 function Spark({ values, max, warn }: { values: number[]; max?: number; warn?: number }) {
   if (values.length < 2) return <div className="spark empty">Not enough minutes yet</div>;
@@ -84,19 +79,15 @@ function Tile({ title, big, small, level, children }: { title: string; big: stri
 }
 
 function Problem({ a, title }: { a: Alert; title: string }) {
-  const next = NEXT[a.check_key];
   return (
     <article className={`problem ${cls(a.level)}`}>
-      <div className="p-top"><span>{LEVEL[a.level] ?? a.level}</span><span>since {time(a.opened_at)}</span></div>
-      <h3>{title}</h3>
-      <p>{human(a.detail)}</p>
-      {next && <div className="p-next">Next: {next}</div>}
-      <div className="p-actions">
-        <Link href={`/runbook/${a.check_key}`}>What to do</Link>
-        {a.seen_at
-          ? <small>seen by {a.seen_by}</small>
-          : <form action="/api/seen" method="post"><input type="hidden" name="id" value={a.id} /><button type="submit">Seen</button></form>}
+      <span className="p-level">{a.level === "critical" ? "Critical" : "Warning"}</span>
+      <div className="p-main">
+        <b>{title}</b>
+        <small>{human(a.detail)} · since {time(a.opened_at)}{a.seen_by ? ` · seen by ${a.seen_by}` : ""}</small>
       </div>
+      <Link href={`/runbook/${a.check_key}`} className="p-link">What to do</Link>
+      {!a.seen_at && <form action="/api/seen" method="post"><input type="hidden" name="id" value={a.id} /><button type="submit">Seen</button></form>}
     </article>
   );
 }
@@ -125,7 +116,7 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
   const jobs = s?.jobs ?? [];
   const backup = w.checks.find((c) => c.key === "db-backup");
 
-  // the tiles; a tile whose checks have a problem moves to "Needs action" (its alert card)
+  // the boxes; a box with a critical problem turns solid red
   const tiles = ([
     { level: worst("website-down", "website-slow"), node: (lvl: Check["level"]) => (
       <Tile key="web" title="Website" level={lvl} big={lastHealth?.status === 200 ? "Up" : lastHealth ? "Not answering" : "Not known yet"}
@@ -155,7 +146,6 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
       <Tile key="db" title="Database" level={lvl} big={s?.database ? `${(s.database.size_bytes / 1048576).toFixed(0)} MB` : "Not known yet"}
         small={s?.database ? `cache hits ${s.database.cache_hit_pct}%` : ""} />) },
   ] as { level: Check["level"]; node: (l: Check["level"]) => React.ReactNode }[]).map((t) => ({ level: t.level, node: t.node(t.level) }));
-  const calm = tiles.filter((t) => t.level === "ok" || t.level === "unknown");
 
   const order = { critical: 0, "early warning": 1, unknown: 2, ok: 3 } as const;
   const rows = [...w.checks]
@@ -181,19 +171,16 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
         <Who who={who} active="wall" />
       </header>
 
-      <section className="strip" aria-label="Needs action">
-        <div className="sec-head"><h2>Needs action</h2><span className="muted">{open.length ? "most urgent first" : ""}</span></div>
+      <section aria-label="All boxes">
+        <div className="tiles">{tiles.map((t) => t.node)}</div>
+      </section>
+
+      <section className="strip" aria-label="Open now">
+        <div className="sec-head"><h2>Open now</h2><span className="muted">{open.length ? `${open.length} open · most urgent first` : ""}</span></div>
         {open.length === 0
           ? <div className="all-clear">Nothing needs action. All checks are fine.</div>
           : <div className="strip-list">{open.map((a) => <Problem key={a.id} a={a} title={titleOf(a.check_key)} />)}</div>}
       </section>
-
-      {calm.length > 0 && (
-        <section aria-label="Everything else">
-          <div className="sec-head"><h2>Everything else</h2><span className="good-text">{calm.length} tiles calm</span></div>
-          <div className="tiles-fill">{calm.map((t) => t.node)}</div>
-        </section>
-      )}
 
       <section className="card checks-card">
         <div className="sec-head">
