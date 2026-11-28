@@ -19,6 +19,22 @@ const human = (t: string | null | undefined) =>
     const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), min = Math.floor((s % 3600) / 60);
     return d ? `${d} d ${h} h` : h ? `${h} h ${min} min` : `${min} min`;
   });
+// short values for the "Every check" list: "0 in the last minute" reads as "0 last minute"
+const short = (t: string | null | undefined) => {
+  let v = human(t);
+  const late = v.match(/^no run in (\d+) hours?: (.+)$/);
+  if (late) return `${late[2].replace(/^hawks-sb-/, "")} late ${late[1]} h`;
+  v = v.replace(/^last run failure at /, "failed ")
+    .replace(/ in the last /g, " last ")
+    .replace(/^0 waiting, oldest 0 seconds$/, "0")
+    .replace(/^0 open over \d+ minutes$/, "0")
+    .replace(/^longest 0 seconds$/, "0 s")
+    .replace(/^longest /, "")
+    .replace(/^reading every minute$/, "every minute")
+    .replace(/ waiting, oldest /, " waiting, ")
+    .replace(/^(\d+) ms on average$/, (_, n) => `${Number(n).toLocaleString("en-IN")} ms avg`);
+  return v;
+};
 const LEVEL: Record<string, string> = { critical: "Critical", "early warning": "Early warning", ok: "Fine", unknown: "Not known yet" };
 const cls = (l: string) => l.replace(" ", "-");
 
@@ -176,22 +192,6 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
           <div className="sec-head"><h2>Everything else</h2><span className="good-text">{calm.length} tiles calm</span></div>
           <div className="tiles">{calm.map((t) => t.node)}</div>
 
-          <section className="card">
-            <div className="sec-head">
-              <h2>Every check</h2>
-              <nav className="filter" aria-label="Filter checks">
-                <Link href="/" className={filter === "all" ? "on" : ""}>All</Link>
-                <Link href="/?f=problems" className={filter === "problems" ? "on" : ""}>Problems</Link>
-                <Link href="/?f=fine" className={filter === "fine" ? "on" : ""}>Fine</Link>
-              </nav>
-            </div>
-            <div className="checks">
-              {rows.map((c) => (
-                <div key={c.key} className="row"><i className={`dot ${cls(c.level)}`} /><Link href={`/runbook/${c.key}`}>{c.title}</Link><small>{human(c.detail)}</small></div>
-              ))}
-              {rows.length === 0 && <p className="muted">No checks here.</p>}
-            </div>
-          </section>
 
           {(s?.slowest?.length ?? 0) > 0 && (
             <section className="card">
@@ -201,6 +201,23 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
           )}
         </div>
       </div>
+
+      <section className="card checks-card">
+        <div className="sec-head">
+          <h2>Every check</h2>
+          <nav className="filter" aria-label="Filter checks">
+            <Link href="/" className={filter === "all" ? "on" : ""}>All</Link>
+            <Link href="/?f=problems" className={filter === "problems" ? "on" : ""}>Problems</Link>
+            <Link href="/?f=fine" className={filter === "fine" ? "on" : ""}>Fine</Link>
+          </nav>
+        </div>
+        <div className="checks">
+          {rows.map((c) => (
+            <div key={c.key} className="row"><i className={`dot ${cls(c.level)}`} /><Link href={`/runbook/${c.key}`}>{c.title}</Link><small>{short(c.detail)}</small></div>
+          ))}
+          {rows.length === 0 && <p className="muted">No checks here.</p>}
+        </div>
+      </section>
     </main>
   );
 }

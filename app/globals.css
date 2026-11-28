@@ -133,3 +133,8 @@ select { font: inherit; color: var(--ink); background: var(--bg); border: 1.5px 
 .pagehead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 22px; border-radius: 22px; background: var(--card); border: 1px solid var(--line); }
 .pagehead > div:first-child { display: flex; flex-direction: column; gap: 4px; }
 .who .topnav { background: var(--raised); }
+
+/* "Every check" across the full width, 3 columns */
+.checks-card .checks { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); column-gap: 44px; }
+.checks-card .row { padding: 10px 0; } .checks-card .row a { font-size: 16px; } .checks-card .row small { font-size: 13px; white-space: nowrap; }
+.checks-card h2 { font-size: 20px; }
