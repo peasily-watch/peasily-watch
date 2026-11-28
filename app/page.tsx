@@ -181,26 +181,19 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
         <Who who={who} active="wall" />
       </header>
 
-      <div className="split">
-        <aside className="rail" aria-label="Needs action">
-          <div className="sec-head"><h2>Needs action</h2><span className="muted">most urgent first</span></div>
-          {open.length === 0 && <div className="all-clear">Nothing needs action. All checks are fine.</div>}
-          {open.map((a) => <Problem key={a.id} a={a} title={titleOf(a.check_key)} />)}
-        </aside>
+      <section className="strip" aria-label="Needs action">
+        <div className="sec-head"><h2>Needs action</h2><span className="muted">{open.length ? "most urgent first" : ""}</span></div>
+        {open.length === 0
+          ? <div className="all-clear">Nothing needs action. All checks are fine.</div>
+          : <div className="strip-list">{open.map((a) => <Problem key={a.id} a={a} title={titleOf(a.check_key)} />)}</div>}
+      </section>
 
-        <div className="rest">
+      {calm.length > 0 && (
+        <section aria-label="Everything else">
           <div className="sec-head"><h2>Everything else</h2><span className="good-text">{calm.length} tiles calm</span></div>
-          <div className="tiles">{calm.map((t) => t.node)}</div>
-
-
-          {(s?.slowest?.length ?? 0) > 0 && (
-            <section className="card">
-              <h2>Slowest work (average)</h2>
-              {s!.slowest!.slice(0, 8).map((x) => <div key={x.what} className="row plain"><span>{x.what}</span><small>{x.mean_ms} ms · {x.calls} calls</small></div>)}
-            </section>
-          )}
-        </div>
-      </div>
+          <div className="tiles-fill">{calm.map((t) => t.node)}</div>
+        </section>
+      )}
 
       <section className="card checks-card">
         <div className="sec-head">
@@ -218,6 +211,12 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
           {rows.length === 0 && <p className="muted">No checks here.</p>}
         </div>
       </section>
+      {(s?.slowest?.length ?? 0) > 0 && (
+        <section className="card">
+          <h2>Slowest work (average)</h2>
+          {s!.slowest!.slice(0, 8).map((x) => <div key={x.what} className="row plain"><span>{x.what}</span><small>{x.mean_ms} ms · {x.calls} calls</small></div>)}
+        </section>
+      )}
     </main>
   );
 }

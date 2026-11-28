@@ -138,3 +138,11 @@ select { font: inherit; color: var(--ink); background: var(--bg); border: 1.5px 
 .checks-card .checks { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); column-gap: 44px; }
 .checks-card .row { padding: 10px 0; } .checks-card .row a { font-size: 16px; } .checks-card .row small { font-size: 13px; white-space: nowrap; }
 .checks-card h2 { font-size: 20px; }
+
+/* No gaps: problems in one full-width row, calm tiles in one row that stretches to fill */
+.strip, .strip + section { display: flex; flex-direction: column; gap: 12px; }
+.strip-list { display: flex; flex-wrap: wrap; gap: 14px; }
+.strip-list .problem { flex: 1 1 360px; min-width: 0; }
+.problem .p-actions { margin-top: auto; }
+.tiles-fill { display: flex; flex-wrap: wrap; gap: 14px; }
+.tiles-fill .tile { flex: 1 1 220px; min-width: 0; }
