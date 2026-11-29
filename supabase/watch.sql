@@ -72,6 +72,19 @@ create table if not exists watch.alerts (
   sends         int not null default 0
 );
 create index if not exists alerts_open on watch.alerts (check_key) where closed_at is null;
+alter table watch.alerts add column if not exists fine_told_at timestamptz;  -- v3: "Fine again" sent
+
+-- v3 · how long a background job may go without a run, from its schedule
+-- (minute hour day-of-month month weekday): a day of the month or a month set
+-- = monthly (32 days); a weekday set = weekly (8 days); otherwise daily or more
+-- often (26 hours).
+create or replace function watch.job_gap(p_schedule text) returns interval
+language sql immutable set search_path = '' as $$
+  select case when f[3] is distinct from '*' or f[4] is distinct from '*' then interval '32 days'
+              when f[5] is distinct from '*' then interval '8 days'
+              else interval '26 hours' end
+    from (select regexp_split_to_array(btrim(coalesce(p_schedule, '')), '\s+') as f) x
+$$;
 
 -- small settings (no secrets): where to look and whom to tell
 create table if not exists watch.settings (
@@ -189,6 +202,7 @@ declare
   n     int;
   v_bad int;
   v_t   text;
+  v_t2  text;
   v_lvl text;
   b     jsonb;
 begin
@@ -244,9 +258,18 @@ begin
       select string_agg(x ->> 'job', ', ') into v_t from jsonb_array_elements(s -> 'jobs') x
        where (x ->> 'active')::boolean and x ->> 'last_status' = 'failed';
       perform watch.set_check('job-failed', 'Background jobs', case when v_t is null then 'ok' else 'critical' end, coalesce('failed: ' || v_t, 'all ran'));
+      -- v3 (29 Nov 2026): the allowed gap follows each job's own schedule. Production
+      -- only reports about the last 29 hours of runs, so a weekly or monthly job
+      -- (hawks-sb-invoices runs on the 1st) usually shows no last run: that is not
+      -- "missed". Daily and more often: no run in 26 hours is missed, as before.
       select string_agg(x ->> 'job', ', ') into v_t from jsonb_array_elements(s -> 'jobs') x
-       where (x ->> 'active')::boolean and (x ->> 'last_start' is null or (x ->> 'last_start')::timestamptz < now() - interval '26 hours');
-      perform watch.set_check('job-missed', 'Background jobs on time', case when v_t is null then 'ok' else 'early warning' end, coalesce('no run in 26 hours: ' || v_t, 'all on time'));
+       where (x ->> 'active')::boolean and watch.job_gap(x ->> 'schedule') = interval '26 hours'
+         and (x ->> 'last_start' is null or (x ->> 'last_start')::timestamptz < now() - interval '26 hours');
+      select string_agg(x ->> 'job', ', ') into v_t2 from jsonb_array_elements(s -> 'jobs') x
+       where (x ->> 'active')::boolean and watch.job_gap(x ->> 'schedule') > interval '26 hours'
+         and (x ->> 'last_start')::timestamptz < now() - watch.job_gap(x ->> 'schedule');
+      v_t := nullif(concat_ws(', ', v_t, v_t2), '');
+      perform watch.set_check('job-missed', 'Background jobs on time', case when v_t is null then 'ok' else 'early warning' end, coalesce('late: ' || v_t, 'all on time'));
     end if;
   end if;
 
@@ -308,13 +331,16 @@ begin
   end loop;
   -- tell once when a critical alert is over
   for a in select al.*, ck.title from watch.alerts al join watch.checks ck on ck.key = al.check_key
-            where al.closed_at > now() - interval '70 seconds' and al.level = 'critical' and al.sends > 0 and al.seen_by is distinct from 'closed-told'
+            -- v3: told once, marked in its own column (an alert someone pressed Seen on kept
+            -- its seen_by, so it was told "Fine again" twice)
+            where al.closed_at > now() - interval '70 seconds' and al.level = 'critical' and al.sends > 0
+              and al.fine_told_at is null and al.seen_by is distinct from 'closed-told'
   loop
     if v_bot is not null and v_chat is not null then
       perform net.http_post(url := 'https://api.telegram.org/bot' || v_bot || '/sendMessage',
         body := jsonb_build_object('chat_id', v_chat, 'text', '🟢 Fine again · ' || a.title));
     end if;
-    update watch.alerts set seen_by = coalesce(seen_by, 'closed-told') where id = a.id;
+    update watch.alerts set fine_told_at = now(), seen_by = coalesce(seen_by, 'closed-told') where id = a.id;
   end loop;
 end $$;
 

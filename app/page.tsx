@@ -134,11 +134,12 @@ export default async function WallScreen({ searchParams }: { searchParams: Promi
     { level: worst("email-slow", "email-failed", "telegram-stuck", "phone-alerts-stuck"), node: (lvl: Check["level"]) => (
       <Tile key="msg" title="Messages waiting" level={lvl} big={q ? `${q.email.waiting + q.telegram.waiting + q.phone.waiting}` : "Not known yet"}
         small={q ? `email ${q.email.waiting} · Telegram ${q.telegram.waiting} · phone ${q.phone.waiting} · failed emails ${q.email.failed_last_hour} this hour` : ""} />) },
-    { level: "ok", node: (lvl: Check["level"]) => (
+    // v3: "Fine" only when production reports the counters; otherwise "Not known yet"
+    { level: s?.pos ? "ok" : "unknown", node: (lvl: Check["level"]) => (
       <Tile key="pos" title="Counters billing" level={lvl} big={s?.pos ? `${s.pos.counters_billing_last_30_min} of ${s.pos.counters}` : "Not known yet"}
         small={s?.pos ? `${s.pos.bills_last_30_min} bills in the last 30 minutes` : ""} />) },
     { level: worst("job-failed", "job-missed"), node: (lvl: Check["level"]) => (
-      <Tile key="jobs" title="Background jobs" level={lvl} big={jobs.length ? `${jobs.filter((j) => j.last_status === "succeeded").length} of ${jobs.length} fine` : "Not known yet"}
+      <Tile key="jobs" title="Background jobs" level={lvl} big={jobs.length ? `${jobs.filter((j) => j.last_status !== "failed").length} of ${jobs.length} fine` : "Not known yet"}
         small={w.checks.find((c) => c.key === "job-failed")?.detail ?? ""} />) },
     { level: backup?.level ?? "unknown", node: (lvl: Check["level"]) => (
       <Tile key="backup" title="Nightly backup" level={lvl} big={backup?.level === "ok" ? "Done" : backup?.level === "critical" ? "Failed" : "Not known yet"} small={backup?.detail ?? ""} />) },
