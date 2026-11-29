@@ -221,3 +221,25 @@ Steps (Sandeep runs `.\go.ps1` in the peasily-watch folder; it copies `watch.sql
 
 Still to come: Phase B (CPU and memory, blocking chains, the detail pages, client health) and Phase C (agents,
 phone calls, phone app crashes). The "is Watch alive" outside check waits for the Vercel plan answer.
+
+---
+
+## Version 4.1 (w003, 30 Nov 2026): "I am on it" answered at once
+
+Until now Watch read the button presses once a minute, so a tap took up to 2 minutes. Now Telegram calls the
+Watch website only when the button is pressed: answered in about a second, no traffic the rest of the time.
+Also: go.ps1 copies watch.sql without breaking the emoji.
+
+**Manish, once (Sandeep runs go.ps1 first):**
+1. Make a long random secret in the password manager: letters, numbers, `_` and `-` only, 40 or more characters.
+2. Vercel (peasily-watch project) → Settings → Environment Variables (Production), add:
+   `TELEGRAM_BOT_TOKEN` = the bot token, and `TELEGRAM_WEBHOOK_SECRET` = that secret. Then Deployments → Redeploy.
+3. In a browser, type (never paste the token or secret in chat):
+   `https://api.telegram.org/bot<BOT TOKEN>/setWebhook?url=https://peasily-watch.vercel.app/api/telegram&secret_token=<SECRET>&allowed_updates=%5B%22callback_query%22%5D`
+   **Expected:** `{"ok":true,"result":true,"description":"Webhook was set"}`
+4. Test: `select watch.set_check('test-alert', 'Test alert', 'critical', 'TEST - please ignore');` → tap **I am on it**.
+   **Expected:** "Thanks, repeats stopped" at once, and "<name> is on it · Test alert" in the group within 2 seconds.
+   Close it: `select watch.set_check('test-alert', 'Test alert', 'ok', 'test finished');`
+
+If the button stops answering: open `https://api.telegram.org/bot<BOT TOKEN>/deleteWebhook`. Watch goes back to
+reading the presses once a minute by itself within an hour.

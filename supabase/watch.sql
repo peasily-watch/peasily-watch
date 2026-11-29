@@ -956,3 +956,72 @@ revoke all on function watch.oncall_now(), watch.set_oncall(int, text, text, tex
 grant execute on function watch.set_oncall(int, text, text, text, text) to service_role;
 
 notify pgrst, 'reload schema';
+
+-- =====================================================================
+-- Version 4.1 (w003, 30 Nov 2026) · "I am on it" answered at once by the Watch website
+-- (Telegram calls it only when the button is pressed). Safe to re-run; keep at the END.
+-- =====================================================================
+-- one press of "I am on it": stops the repeats; returns the alert's title, or null if
+-- someone already took it or it is fixed
+create or replace function watch.telegram_ack(p_id bigint, p_who text) returns text
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_title text;
+  v_who   text := coalesce(nullif(left(btrim(p_who), 60), ''), 'Telegram');
+begin
+  update watch.alerts set seen_at = now(), seen_by = v_who
+   where id = p_id and seen_at is null and closed_at is null
+  returning (select title from watch.checks where key = check_key) into v_title;
+  if v_title is not null then
+    insert into watch.events (kind, text) values ('taken', v_who || ' is on it: ' || v_title);
+  end if;
+  return v_title;
+end $$;
+revoke all on function watch.telegram_ack(bigint, text) from public, anon, authenticated;
+grant execute on function watch.telegram_ack(bigint, text) to service_role;
+
+-- the once-a-minute reading stays as a fallback, and stops by itself while the website
+-- answers instead: Telegram refuses that reading (409) once its web address is set
+create or replace function watch.tg_poll() returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_bot   text := watch.secret('telegram_bot_token');
+  p       watch.probes;
+  u       jsonb;
+  v_off   bigint := coalesce(nullif(watch.setting('tg_offset'), '')::bigint, 0);
+  v_id    bigint;
+  v_who   text;
+  v_title text;
+begin
+  if v_bot is null then return; end if;
+  -- the website answers the button: look again only once an hour
+  if exists (select 1 from watch.probes where kind = 'tg' and done and status = 409 and at > now() - interval '1 hour') then return; end if;
+  select * into p from watch.probes where kind = 'tg' and done and label is null order by at desc limit 1;
+  if found then
+    update watch.probes set label = 'read' where id = p.id;
+    for u in select x from jsonb_array_elements(coalesce(p.body -> 'result', '[]')) x loop
+      v_off := greatest(v_off, (u ->> 'update_id')::bigint + 1);
+      if u -> 'callback_query' ->> 'data' like 'ack:%' then
+        v_id := nullif(substring(u -> 'callback_query' ->> 'data' from 5), '')::bigint;
+        v_who := btrim(coalesce(u -> 'callback_query' -> 'from' ->> 'first_name', '') || ' '
+                       || coalesce(u -> 'callback_query' -> 'from' ->> 'last_name', ''));
+        v_title := watch.telegram_ack(v_id, v_who);
+        perform net.http_post(url := 'https://api.telegram.org/bot' || v_bot || '/answerCallbackQuery',
+          body := jsonb_build_object('callback_query_id', u -> 'callback_query' ->> 'id',
+                                     'text', case when v_title is null then 'Already taken or fixed' else 'Thanks, repeats stopped' end));
+        if v_title is not null then
+          perform watch.tg_send('🙋 ' || coalesce(nullif(left(v_who, 60), ''), 'Someone') || ' is on it · ' || v_title);
+        end if;
+      end if;
+    end loop;
+    update watch.settings set value = v_off::text where key = 'tg_offset';
+  end if;
+  if not exists (select 1 from watch.probes where kind = 'tg' and not done) then
+    insert into watch.probes (kind, request_id) values ('tg',
+      net.http_get(url := 'https://api.telegram.org/bot' || v_bot || '/getUpdates',
+                   params := jsonb_build_object('offset', v_off::text, 'timeout', '0', 'allowed_updates', '["callback_query"]'),
+                   timeout_milliseconds := 10000));
+  end if;
+end $$;
+
+notify pgrst, 'reload schema';

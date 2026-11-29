@@ -61,7 +61,8 @@ Remove-Item $tgzPath, $notePath
 Write-Host ""
 Write-Host "SENT. The wall screen is live in about 2 minutes (Vercel builds it by itself)." -ForegroundColor Green
 if ($sqlChanged) {
-  Get-Content -Raw "supabase\watch.sql" | Set-Clipboard
+  # -Encoding UTF8: without it Windows PowerShell breaks the emoji in Telegram messages (w002 did)
+  Get-Content -Raw -Encoding UTF8 "supabase\watch.sql" | Set-Clipboard
   Write-Host ""
   Write-Host "ONE MORE STEP: watch.sql changed and is copied now." -ForegroundColor Yellow
   Write-Host "  Watch Supabase (support@peasily.com) -> SQL Editor -> New query -> paste -> Run." -ForegroundColor Yellow
