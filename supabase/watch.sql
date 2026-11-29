@@ -532,3 +532,427 @@ select cron.schedule('peasily-watch-extras', '* * * * *', $$select watch.extras(
 
 -- let the website's Data API see the new functions straight away
 notify pgrst, 'reload schema';
+
+-- =====================================================================
+-- Version 4 (w002, 29 Nov 2026) · the Watch 0 wall, on call and the climb,
+-- "I am on it" in Telegram, limits and expiry dates, deliveries and quiet time.
+-- Safe to re-run; always keep this section at the END of the file.
+-- =====================================================================
+alter table watch.probes drop constraint if exists probes_kind_check;
+alter table watch.probes add constraint probes_kind_check
+  check (kind in ('health', 'backup', 'tests', 'tg', 'commits', 'artifacts', 'domain'));
+alter table watch.probes add column if not exists headers jsonb;   -- GitHub tells the key's expiry date here
+alter table watch.probes add column if not exists label text;      -- the domain checked; 'read' for a handled Telegram answer
+alter table watch.alerts add column if not exists climbed_at timestamptz;
+
+insert into watch.settings (key, value) values
+  ('oncall_people', 'Manish,Sandeep,Rakesh'),
+  ('climb_minutes', '15'),        -- nobody took a critical alert: tell the backup person
+  ('quiet_minutes', '15'),        -- after a delivery reaches GitHub, new alerts wait this long
+  ('quiet_until', ''),
+  ('last_commit', ''),
+  ('tg_offset', '0'),
+  ('github_storage_mb', '500'),   -- GitHub's free storage for backups
+  ('db_disk_gb', '8'),            -- production database disk included in the plan
+  ('resend_day_limit', '100'),    -- email service free plan
+  ('resend_month_limit', '3000'),
+  ('domains', 'hawksdynamics.com,peasily.com')
+on conflict (key) do nothing;
+-- the wall's real address until watch.peasily.com is set up (runbook buttons in Telegram open it)
+update watch.settings set value = 'https://peasily-watch.vercel.app' where key = 'wall_url' and value = 'https://watch.peasily.com';
+
+-- who is on call: one row a weekday (India time), day 8 AM to 10 PM, night 10 PM to 8 AM
+create table if not exists watch.oncall (
+  day           int primary key check (day between 1 and 7),   -- 1 Monday ... 7 Sunday
+  day_person    text not null,
+  night_person  text not null,
+  backup        text not null
+);
+insert into watch.oncall (day, day_person, night_person, backup) values
+  (1, 'Manish', 'Sandeep', 'Rakesh'), (2, 'Manish', 'Sandeep', 'Rakesh'), (3, 'Manish', 'Sandeep', 'Rakesh'),
+  (4, 'Manish', 'Sandeep', 'Rakesh'), (5, 'Manish', 'Sandeep', 'Rakesh'), (6, 'Manish', 'Sandeep', 'Rakesh'),
+  (7, 'Sandeep', 'Manish', 'Rakesh')
+on conflict (day) do nothing;
+
+-- the Today timeline: deliveries, backups, who took which alert
+create table if not exists watch.events (
+  id    bigint generated always as identity primary key,
+  at    timestamptz not null default now(),
+  kind  text not null,
+  text  text not null,
+  ref   text unique
+);
+create index if not exists events_at on watch.events (at desc);
+
+do $$
+declare t text;
+begin
+  foreach t in array array['oncall', 'events'] loop
+    execute format('alter table watch.%I enable row level security', t);
+    execute format('revoke all on watch.%I from public, anon, authenticated', t);
+  end loop;
+end $$;
+
+-- who is on call right now, and until when
+create or replace function watch.oncall_now() returns jsonb
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  lt  timestamp := now() at time zone 'Asia/Kolkata';
+  d   int := extract(isodow from lt)::int;
+  h   int := extract(hour from lt)::int;
+  r   watch.oncall;
+begin
+  if h >= 8 and h < 22 then
+    select * into r from watch.oncall where day = d;
+    return jsonb_build_object('person', r.day_person, 'backup', r.backup, 'until', '10:00 PM', 'next', r.night_person);
+  elsif h >= 22 then
+    select * into r from watch.oncall where day = d;
+    return jsonb_build_object('person', r.night_person, 'backup', r.backup, 'until', '8:00 AM',
+                              'next', (select day_person from watch.oncall where day = d % 7 + 1));
+  else
+    select * into r from watch.oncall where day = (d + 5) % 7 + 1;   -- yesterday's night
+    return jsonb_build_object('person', r.night_person, 'backup', r.backup, 'until', '8:00 AM',
+                              'next', (select day_person from watch.oncall where day = d));
+  end if;
+end $$;
+
+-- the Alerts and on call page changes one weekday; names must be on the people list
+create or replace function watch.set_oncall(p_day int, p_day_person text, p_night text, p_backup text, p_by text) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  ppl  text[] := string_to_array(watch.setting('oncall_people'), ',');
+  v_old text;
+begin
+  if p_day not between 1 and 7 then raise exception 'Day must be 1 to 7'; end if;
+  if not (btrim(p_day_person) = any (ppl) and btrim(p_night) = any (ppl) and btrim(p_backup) = any (ppl)) then
+    raise exception 'Choose people from the on-call list';
+  end if;
+  select day_person || ' / ' || night_person || ' / ' || backup into v_old from watch.oncall where day = p_day;
+  update watch.oncall set day_person = btrim(p_day_person), night_person = btrim(p_night), backup = btrim(p_backup) where day = p_day;
+  if v_old is distinct from btrim(p_day_person) || ' / ' || btrim(p_night) || ' / ' || btrim(p_backup) then
+    insert into watch.setting_changes (key, old_value, new_value, changed_by)
+      values ('on call, day ' || p_day, v_old, btrim(p_day_person) || ' / ' || btrim(p_night) || ' / ' || btrim(p_backup),
+              left(coalesce(nullif(btrim(p_by), ''), 'unknown'), 60));
+  end if;
+end $$;
+
+-- one Telegram message, with optional buttons
+create or replace function watch.tg_send(p_text text, p_markup jsonb default null) returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_bot  text := watch.secret('telegram_bot_token');
+  v_chat text := watch.secret('telegram_chat_id');
+begin
+  if v_bot is null or v_chat is null then return; end if;
+  perform net.http_post(url := 'https://api.telegram.org/bot' || v_bot || '/sendMessage',
+    body := jsonb_build_object('chat_id', v_chat, 'text', p_text, 'disable_web_page_preview', true)
+            || case when p_markup is null then '{}'::jsonb else jsonb_build_object('reply_markup', p_markup) end);
+end $$;
+
+-- the buttons under an alert: "I am on it" (answered by watch.tg_poll) and "What to do"
+create or replace function watch.alert_buttons(p_id bigint, p_key text) returns jsonb
+language sql stable set search_path = '' as $$
+  select jsonb_build_object('inline_keyboard', jsonb_build_array(jsonb_build_array(
+           jsonb_build_object('text', 'I am on it', 'callback_data', 'ack:' || p_id),
+           jsonb_build_object('text', 'What to do', 'url', watch.setting('wall_url') || '/runbook/' || p_key))))
+$$;
+
+-- every minute: read who pressed "I am on it" (Telegram keeps the presses until asked; no web address
+-- or extra key is needed), then ask again for the next ones
+create or replace function watch.tg_poll() returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_bot  text := watch.secret('telegram_bot_token');
+  p      watch.probes;
+  u      jsonb;
+  v_off  bigint := coalesce(nullif(watch.setting('tg_offset'), '')::bigint, 0);
+  v_id   bigint;
+  v_who  text;
+  v_title text;
+begin
+  if v_bot is null then return; end if;
+  select * into p from watch.probes where kind = 'tg' and done and label is null order by at desc limit 1;
+  if found then
+    update watch.probes set label = 'read' where id = p.id;
+    for u in select x from jsonb_array_elements(coalesce(p.body -> 'result', '[]')) x loop
+      v_off := greatest(v_off, (u ->> 'update_id')::bigint + 1);
+      if u -> 'callback_query' ->> 'data' like 'ack:%' then
+        v_id := nullif(substring(u -> 'callback_query' ->> 'data' from 5), '')::bigint;
+        v_who := left(btrim(coalesce(u -> 'callback_query' -> 'from' ->> 'first_name', '') || ' '
+                            || coalesce(u -> 'callback_query' -> 'from' ->> 'last_name', '')), 60);
+        update watch.alerts set seen_at = now(), seen_by = coalesce(nullif(v_who, ''), 'Telegram')
+         where id = v_id and seen_at is null and closed_at is null
+        returning (select title from watch.checks where key = check_key) into v_title;
+        perform net.http_post(url := 'https://api.telegram.org/bot' || v_bot || '/answerCallbackQuery',
+          body := jsonb_build_object('callback_query_id', u -> 'callback_query' ->> 'id',
+                                     'text', case when v_title is null then 'Already taken or fixed' else 'Thanks, repeats stopped' end));
+        if v_title is not null then
+          perform watch.tg_send('🙋 ' || coalesce(nullif(v_who, ''), 'Someone') || ' is on it · ' || v_title);
+          insert into watch.events (kind, text) values ('taken', coalesce(nullif(v_who, ''), 'Someone') || ' is on it: ' || v_title);
+        end if;
+      end if;
+    end loop;
+    update watch.settings set value = v_off::text where key = 'tg_offset';
+  end if;
+  if not exists (select 1 from watch.probes where kind = 'tg' and not done) then
+    insert into watch.probes (kind, request_id) values ('tg',
+      net.http_get(url := 'https://api.telegram.org/bot' || v_bot || '/getUpdates',
+                   params := jsonb_build_object('offset', v_off::text, 'timeout', '0', 'allowed_updates', '["callback_query"]'),
+                   timeout_milliseconds := 10000));
+  end if;
+end $$;
+
+-- more outside questions: the latest deliveries (every 2 minutes), backup storage (hourly),
+-- web address expiry dates (daily), and GitHub's key expiry date (read from its answers)
+create or replace function watch.collect_more() returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_gh  text := watch.secret('github_token');
+  h     jsonb;
+  d     text;
+  m     int := extract(minute from now())::int;
+begin
+  update watch.probes p set headers = r.headers
+    from net._http_response r
+   where r.id = p.request_id and p.kind in ('backup', 'commits') and p.headers is null and p.at > now() - interval '1 hour';
+  if v_gh is not null then
+    h := jsonb_build_object('Authorization', 'Bearer ' || v_gh, 'Accept', 'application/vnd.github+json', 'User-Agent', 'peasily-watch');
+    if m % 2 = 0 then
+      insert into watch.probes (kind, request_id) values ('commits',
+        net.http_get(url := 'https://api.github.com/repos/' || watch.setting('github_repo') || '/commits?per_page=10&sha=main', headers := h, timeout_milliseconds := 10000));
+    end if;
+    if m = 5 or not exists (select 1 from watch.probes where kind = 'artifacts' and at > now() - interval '61 minutes') then
+      insert into watch.probes (kind, request_id) values ('artifacts',
+        net.http_get(url := 'https://api.github.com/repos/' || watch.setting('github_repo') || '/actions/artifacts?per_page=100', headers := h, timeout_milliseconds := 10000));
+    end if;
+  end if;
+  if not exists (select 1 from watch.probes where kind = 'domain' and at > now() - interval '23 hours') then
+    foreach d in array string_to_array(watch.setting('domains'), ',') loop
+      insert into watch.probes (kind, label, request_id) values ('domain', btrim(d),
+        net.http_get(url := 'https://rdap.verisign.com/com/v1/domain/' || btrim(d), timeout_milliseconds := 10000));
+    end loop;
+  end if;
+end $$;
+
+-- the new checks, deliveries on the timeline and the quiet time after a delivery
+create or replace function watch.evaluate_more() returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  s       jsonb := (select data from watch.snapshots where ok order by at desc limit 1);
+  b       jsonb;
+  c       jsonb;
+  v_exp   timestamptz;
+  v_days  int;
+  v_mb    numeric;
+  v_lim   numeric;
+  v_t     text;
+  v_first text;
+  v_quiet int := coalesce(nullif(watch.setting('quiet_minutes'), '')::int, 15);
+begin
+  -- deliveries: every commit on main (dNNN deliveries) goes on the timeline; a new one starts the quiet time
+  select body into b from watch.probes where kind = 'commits' and done and status = 200 order by at desc limit 1;
+  if b is not null and jsonb_typeof(b) = 'array' then
+    for c in select x from jsonb_array_elements(b) x loop
+      insert into watch.events (at, kind, text, ref)
+      values ((c -> 'commit' -> 'committer' ->> 'date')::timestamptz, 'delivery',
+              left(split_part(c -> 'commit' ->> 'message', E'\n', 1), 140), c ->> 'sha')
+      on conflict (ref) do nothing;
+    end loop;
+    v_first := b -> 0 ->> 'sha';
+    if v_first is distinct from nullif(watch.setting('last_commit'), '') then
+      update watch.settings set value = v_first where key = 'last_commit';
+      if (b -> 0 -> 'commit' -> 'committer' ->> 'date')::timestamptz > now() - make_interval(mins => v_quiet) then
+        update watch.settings set value = (now() + make_interval(mins => v_quiet))::text where key = 'quiet_until';
+      end if;
+    end if;
+  end if;
+
+  -- the nightly backup on the timeline
+  select body -> 'workflow_runs' -> 0 into b from watch.probes where kind = 'backup' and done and status = 200 order by at desc limit 1;
+  if b is not null and b ->> 'conclusion' is not null then
+    insert into watch.events (at, kind, text, ref)
+    values ((b ->> 'updated_at')::timestamptz, 'backup',
+            case when b ->> 'conclusion' = 'success' then 'Nightly backup finished in '
+                      || greatest(1, round(extract(epoch from (b ->> 'updated_at')::timestamptz - (b ->> 'run_started_at')::timestamptz) / 60))::int || ' min'
+                 else 'Nightly backup ' || (b ->> 'conclusion') end,
+            'backup-' || (b ->> 'id'))
+    on conflict (ref) do nothing;
+  end if;
+
+  -- Watch's GitHub key: the expiry date GitHub sends with every answer
+  select coalesce(headers ->> 'github-authentication-token-expiration', headers ->> 'GitHub-Authentication-Token-Expiration') into v_t
+    from watch.probes where kind in ('backup', 'commits') and headers is not null order by at desc limit 1;
+  if found then
+    if v_t is null then
+      perform watch.set_check('token-expiry', 'Watch''s GitHub key', 'ok', 'no expiry date');
+    else
+      begin v_exp := v_t::timestamptz; exception when others then v_exp := null; end;
+      if v_exp is not null then
+        v_days := floor(extract(epoch from v_exp - now()) / 86400)::int;
+        perform watch.set_check('token-expiry', 'Watch''s GitHub key',
+          case when v_days <= 3 then 'critical' when v_days <= 30 then 'early warning' else 'ok' end,
+          'expires in ' || v_days || ' days, ' || to_char(v_exp at time zone 'Asia/Kolkata', 'DD Mon YYYY'));
+      end if;
+    end if;
+  end if;
+
+  -- GitHub storage used by the kept backups
+  select body into b from watch.probes where kind = 'artifacts' and done and status = 200 order by at desc limit 1;
+  if b is not null then
+    select coalesce(sum((x ->> 'size_in_bytes')::numeric), 0) / 1048576 into v_mb
+      from jsonb_array_elements(coalesce(b -> 'artifacts', '[]')) x where not coalesce((x ->> 'expired')::boolean, false);
+    v_lim := coalesce(nullif(watch.setting('github_storage_mb'), '')::numeric, 500);
+    perform watch.set_check('github-storage', 'GitHub storage for backups',
+      case when v_mb >= v_lim * 0.95 then 'critical' when v_mb >= v_lim * 0.8 then 'early warning' else 'ok' end,
+      round(v_mb) || ' MB of ' || v_lim || ' MB used (' || round(100 * v_mb / v_lim) || '%)');
+  end if;
+
+  -- web address expiry dates (the earliest one)
+  select min((e ->> 'eventDate')::timestamptz), string_agg(p.label || ' ' || to_char((e ->> 'eventDate')::timestamptz at time zone 'Asia/Kolkata', 'DD Mon YYYY'), ', ' order by p.label)
+    into v_exp, v_t
+    from (select distinct on (label) label, body from watch.probes where kind = 'domain' and done and status = 200 order by label, at desc) p
+    cross join lateral jsonb_array_elements(coalesce(p.body -> 'events', '[]')) e
+   where e ->> 'eventAction' = 'expiration';
+  if v_exp is not null then
+    v_days := floor(extract(epoch from v_exp - now()) / 86400)::int;
+    perform watch.set_check('domain-expiry', 'Web addresses',
+      case when v_days <= 7 then 'critical' when v_days <= 30 then 'early warning' else 'ok' end,
+      'first expires in ' || v_days || ' days · ' || v_t);
+  end if;
+
+  if s is not null then
+    -- the email service's limits (from d384 on)
+    if s ? 'email_sent' then
+      perform watch.set_check('email-quota', 'Email service limits',
+        case when (s -> 'email_sent' ->> 'sent_today')::numeric >= watch.setting('resend_day_limit')::numeric
+               or (s -> 'email_sent' ->> 'sent_month')::numeric >= watch.setting('resend_month_limit')::numeric then 'critical'
+             when (s -> 'email_sent' ->> 'sent_today')::numeric >= 0.8 * watch.setting('resend_day_limit')::numeric
+               or (s -> 'email_sent' ->> 'sent_month')::numeric >= 0.8 * watch.setting('resend_month_limit')::numeric then 'early warning'
+             else 'ok' end,
+        (s -> 'email_sent' ->> 'sent_today') || ' of ' || watch.setting('resend_day_limit') || ' today · '
+          || (s -> 'email_sent' ->> 'sent_month') || ' of ' || watch.setting('resend_month_limit') || ' this month');
+    end if;
+    -- the production database's disk
+    if s ? 'database' then
+      v_mb := (s -> 'database' ->> 'size_bytes')::numeric / 1073741824;
+      v_lim := coalesce(nullif(watch.setting('db_disk_gb'), '')::numeric, 8);
+      perform watch.set_check('db-disk', 'Database disk',
+        case when v_mb >= v_lim * 0.9 then 'critical' when v_mb >= v_lim * 0.8 then 'early warning' else 'ok' end,
+        round(v_mb, 2) || ' GB of ' || v_lim || ' GB (' || round(100 * v_mb / v_lim) || '%)');
+    end if;
+  end if;
+
+  delete from watch.events where at < now() - interval '14 days';
+end $$;
+
+-- the alerts: as before, plus the on-call name, the buttons, the climb and the quiet time
+create or replace function watch.notify() returns void
+language plpgsql security definer set search_path = '' as $$
+declare
+  a        record;
+  v_mail   text := watch.secret('resend_api_key');
+  v_every  int  := coalesce(nullif(watch.setting('repeat_minutes'), '')::int, 2);
+  v_climb  int  := coalesce(nullif(watch.setting('climb_minutes'), '')::int, 15);
+  v_quiet  timestamptz := nullif(watch.setting('quiet_until'), '')::timestamptz;
+  oc       jsonb := watch.oncall_now();
+  v_text   text;
+begin
+  for a in
+    select al.*, ck.title from watch.alerts al join watch.checks ck on ck.key = al.check_key
+     where al.closed_at is null and (
+           (al.last_sent_at is null and (v_quiet is null or now() >= v_quiet))
+        or (al.level = 'critical' and al.seen_at is null and al.last_sent_at < now() - make_interval(mins => v_every)))
+  loop
+    v_text := case when a.level = 'critical' then '🔴 CRITICAL' else '🟡 Early warning' end || ' · ' || a.title || E'\n' || coalesce(a.detail, '')
+              || E'\nOn call: ' || coalesce(oc ->> 'person', 'nobody set')
+              || case when a.sends > 0 then E'\n(repeat ' || (a.sends + 1) || ' · press "I am on it" to stop)' else '' end;
+    perform watch.tg_send(v_text, watch.alert_buttons(a.id, a.check_key));
+    if v_mail is not null and a.sends = 0 then
+      perform net.http_post(url := 'https://api.resend.com/emails',
+        headers := jsonb_build_object('Authorization', 'Bearer ' || v_mail, 'Content-Type', 'application/json'),
+        body := jsonb_build_object('from', watch.setting('email_from'), 'to', jsonb_build_array(watch.setting('email_to')),
+                                   'subject', 'Peasily Watch: ' || a.title || ' (' || a.level || ')',
+                                   'text', v_text || E'\nWhat to do: ' || watch.setting('wall_url') || '/runbook/' || a.check_key));
+    end if;
+    update watch.alerts set last_sent_at = now(), sends = sends + 1 where id = a.id;
+  end loop;
+
+  -- the climb: a critical alert nobody took tells the backup person once
+  for a in select al.*, ck.title from watch.alerts al join watch.checks ck on ck.key = al.check_key
+            where al.closed_at is null and al.level = 'critical' and al.seen_at is null and al.climbed_at is null
+              and al.sends > 0 and al.opened_at < now() - make_interval(mins => v_climb)
+  loop
+    perform watch.tg_send('⬆️ Nobody has taken this for ' || v_climb || ' minutes · ' || a.title || E'\n'
+                          || coalesce(oc ->> 'backup', 'Backup') || ', please look. On call: ' || coalesce(oc ->> 'person', '-'),
+                          watch.alert_buttons(a.id, a.check_key));
+    update watch.alerts set climbed_at = now() where id = a.id;
+  end loop;
+
+  -- tell once when a critical alert is over (v3 rule kept)
+  for a in select al.*, ck.title from watch.alerts al join watch.checks ck on ck.key = al.check_key
+            where al.closed_at > now() - interval '70 seconds' and al.level = 'critical' and al.sends > 0
+              and al.fine_told_at is null and al.seen_by is distinct from 'closed-told'
+  loop
+    perform watch.tg_send('🟢 Fine again · ' || a.title);
+    update watch.alerts set fine_told_at = now(), seen_by = coalesce(seen_by, 'closed-told') where id = a.id;
+  end loop;
+end $$;
+
+-- one call for the Watch 0 wall: everything v1 gave, plus on call, today's timeline and the trends
+create or replace function watch.wall() returns jsonb
+language sql stable security definer set search_path = '' as $$
+  select jsonb_build_object(
+    'now', now(),
+    'snapshot', (select jsonb_build_object('at', at, 'ok', ok, 'data', data, 'error', error) from watch.snapshots order by at desc limit 1),
+    'health', (select coalesce(jsonb_agg(jsonb_build_object('at', at, 'status', status, 'ms', ms) order by at), '[]')
+                 from (select at, status, ms from watch.probes where kind = 'health' and done order by at desc limit 60) x),
+    'connections', (select coalesce(jsonb_agg(jsonb_build_object('at', at, 'n', (data -> 'connections' ->> 'total')::int) order by at), '[]')
+                      from (select at, data from watch.snapshots where ok order by at desc limit 60) x),
+    'checks', (select coalesce(jsonb_agg(to_jsonb(c) order by case c.level when 'critical' then 0 when 'early warning' then 1 when 'unknown' then 2 else 3 end, c.title), '[]') from watch.checks c),
+    'alerts', (select coalesce(jsonb_agg(to_jsonb(a) order by a.opened_at desc), '[]')
+                 from (select * from watch.alerts where closed_at is null or closed_at > now() - interval '24 hours' order by opened_at desc limit 30) a),
+    'oncall', watch.oncall_now(),
+    'quiet_until', nullif(watch.setting('quiet_until'), ''),
+    'uptime_today', (select round(100.0 * count(*) filter (where status = 200) / nullif(count(*), 0), 1) from watch.probes
+                      where kind = 'health' and done and at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'),
+    'size_week_ago', (select (data -> 'database' ->> 'size_bytes')::bigint from watch.snapshots
+                       where ok and at < now() - interval '7 days' order by at desc limit 1),
+    'conn_peak_7d', (select jsonb_build_object('n', (data -> 'connections' ->> 'total')::int, 'at', at) from watch.snapshots
+                      where ok and at > now() - interval '7 days' order by (data -> 'connections' ->> 'total')::int desc nulls last limit 1),
+    'today', (select coalesce(jsonb_agg(jsonb_build_object('at', at, 'kind', kind, 'text', text) order by at desc), '[]') from (
+                select at, kind, text from watch.events
+                 where at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'
+                union all
+                select al.opened_at, 'alert', initcap(al.level) || ': ' || coalesce(c.title, al.check_key) from watch.alerts al
+                  left join watch.checks c on c.key = al.check_key
+                 where al.opened_at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'
+                union all
+                select al.closed_at, 'fixed', 'Fine again: ' || coalesce(c.title, al.check_key) from watch.alerts al
+                  left join watch.checks c on c.key = al.check_key
+                 where al.closed_at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'
+                order by 1 desc limit 14) t),
+    'rota', (select coalesce(jsonb_agg(to_jsonb(o) order by o.day), '[]') from watch.oncall o),
+    'people', to_jsonb(string_to_array(watch.setting('oncall_people'), ',')),
+    'services', (select coalesce(jsonb_object_agg(kind, status), '{}') from (select distinct on (kind) kind, status from watch.probes
+                  where done and kind in ('health', 'commits', 'tg', 'domain') order by kind, at desc) x),
+    'backup', (select jsonb_build_object('conclusion', r ->> 'conclusion', 'started', r ->> 'run_started_at', 'ended', r ->> 'updated_at')
+                 from (select body -> 'workflow_runs' -> 0 as r from watch.probes where kind = 'backup' and done and status = 200 order by at desc limit 1) x)
+  )
+$$;
+
+create or replace function watch.tick() returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform watch.collect();
+  perform watch.collect_more();
+  perform watch.evaluate();
+  perform watch.evaluate_more();
+  perform watch.tg_poll();
+  perform watch.notify();
+end $$;
+
+revoke all on function watch.oncall_now(), watch.set_oncall(int, text, text, text, text), watch.tg_send(text, jsonb),
+  watch.alert_buttons(bigint, text), watch.tg_poll(), watch.collect_more(), watch.evaluate_more() from public, anon, authenticated;
+grant execute on function watch.set_oncall(int, text, text, text, text) to service_role;
+
+notify pgrst, 'reload schema';

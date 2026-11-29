@@ -196,3 +196,28 @@ sign-in failures, POS counters gone quiet, outlets without a day closing, automa
 What it adds: alert history (7, 30 or 90 days); settings for the repeat time, a reminder every few hours for
 an alert that was seen but not fixed, and a daily "Watch is alive" Telegram message (on at 9 am by default;
 if it does not arrive, Watch has stopped). Every settings change is recorded with the name of who made it.
+
+---
+
+## Version 4 (w002, 29 Nov 2026): the Watch 0 wall, on call, "I am on it" in Telegram
+
+What changed: the wall is the approved Watch 0 design (12 boxes, Before users notice, Last 60 minutes,
+Today). New page **Alerts and on call**: open alerts, how an alert climbs, the on-call table (change a day
+and press Save), every check, slowest database work. Telegram alerts now name who is on call and carry two
+buttons, **I am on it** (stops the repeats, like Seen) and **What to do** (opens the runbook). A critical
+alert nobody takes in 15 minutes is sent again naming the backup person. New checks: Watch's GitHub key
+expiry, GitHub storage for backups, web address expiry dates, email service limits, database disk.
+After a delivery reaches GitHub, new alerts wait 15 minutes (quiet time), so a delivery does not page anyone.
+
+Steps (Sandeep runs `.\go.ps1` in the peasily-watch folder; it copies `watch.sql`):
+1. Watch Supabase → SQL Editor → New query → paste → Run. **Expected:** Success.
+2. Within 2 minutes the wall shows the new design; the Telegram group gets nothing new unless something is wrong.
+3. Test "I am on it": `select watch.set_check('test-alert', 'Test alert', 'critical', 'TEST - please ignore');`
+   **Expected:** a Telegram message with two buttons. Tap **I am on it**: within 1 minute the group says
+   "<your name> is on it · Test alert" and the repeats stop. Then close it:
+   `select watch.set_check('test-alert', 'Test alert', 'ok', 'test finished');` → 🟢 Fine again.
+4. If the buttons do nothing after 2 minutes: the bot may have a web address set from earlier tests. In a browser:
+   `https://api.telegram.org/bot<BOT TOKEN>/deleteWebhook` (type the token yourself, never paste it in chat).
+
+Still to come: Phase B (CPU and memory, blocking chains, the detail pages, client health) and Phase C (agents,
+phone calls, phone app crashes). The "is Watch alive" outside check waits for the Vercel plan answer.

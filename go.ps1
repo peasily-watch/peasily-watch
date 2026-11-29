@@ -51,7 +51,7 @@ if ($LASTEXITCODE -ne 0) { Stop-Go "$Name.tgz could not be opened." }
 $sqlChanged = [bool](git status --porcelain -- supabase/watch.sql)
 
 Step "Sending to GitHub"
-git add -A -- . ":!$Name.tgz" ":!$Name.txt"
+git add -A   # wNNN.tgz and wNNN.txt are ignored by .gitignore
 git commit -m $message
 if ($LASTEXITCODE -ne 0) { Stop-Go "nothing to commit, or the commit did not work." }
 git push
